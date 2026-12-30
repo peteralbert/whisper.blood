@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t w_addr;
+    uint64_t bias_addr;
+    uint64_t sum_addr;
+    uint64_t norm_addr;
+    uint n_rows;
+    uint n_embd;
+    uint b_rows;
+    float eps;
+} pc;
+
+shared float red[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint l = gl_SubgroupInvocationID;
+    if (row >= pc.n_rows) return;
+
+    uint n = pc.n_embd;
+    uint64_t ra = uint64_t(row) * uint64_t(n);
+    uint64_t rb = uint64_t(row % pc.b_rows) * uint64_t(n);
+    FloatBuf a = FloatBuf(pc.a_addr + ra * 4ul);
+    FloatBuf b = FloatBuf(pc.b_addr + rb * 4ul);
+    FloatBuf w = FloatBuf(pc.w_addr);
+    FloatBuf bias = FloatBuf(pc.bias_addr);
+    FloatOut sum_out = FloatOut(pc.sum_addr + ra * 4ul);
+    FloatOut norm_out = FloatOut(pc.norm_addr + ra * 4ul);
+
+    float v[4];
+    float s = 0.0;
+    for (uint i = 0u; i < 4u; i++) {
+        uint c = tid + i * 256u;
+        v[i] = c < n ? (a.d[c] + b.d[c]) : 0.0;
+        s += v[i];
+    }
+    s = subgroupAdd(s);
+    if (l == 0u) red[sg] = s;
+    barrier();
+    s = 0.0;
+    for (uint g = 0u; g < 8u; g++) s += red[g];
+    float mean = s / float(n);
+    barrier();
+
+    float q = 0.0;
+    for (uint i = 0u; i < 4u; i++) {
+        uint c = tid + i * 256u;
+        float d = v[i] - mean;
+        if (c < n) q += d * d;
+    }
+    q = subgroupAdd(q);
+    if (l == 0u) red[sg] = q;
+    barrier();
+    q = 0.0;
+    for (uint g = 0u; g < 8u; g++) q += red[g];
+    float inv = 1.0 / sqrt(q / float(n) + pc.eps);
+
+    for (uint i = 0u; i < 4u; i++) {
+        uint c = tid + i * 256u;
+        if (c < n) {
+            sum_out.d[c] = v[i];
+            norm_out.d[c] = (v[i] - mean) * inv * w.d[c] + bias.d[c];
+        }
+    }
+}

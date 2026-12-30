@@ -12,6 +12,12 @@ Package {
             c_flags: ["-std=gnu23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["Metal", "Foundation"]
         }
+        linux: Link {
+            c_sources: ["vulkan_bridge.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror"]
+            libs: ["vulkan"]
+        }
     }
     batches: [
         Batch { name: "wb", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }

@@ -1,0 +1,97 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x_id = 4, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Vec2Out { vec2 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Half2Buf { f16vec2 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UintBuf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t o_addr;
+    uint64_t slot_addr;
+    uint64_t len_addr;
+    uint n_heads;
+    uint cap;
+    uint slot_stride;
+    uint n_rows;
+} pc;
+
+const float NEG = -1e30;
+
+shared float sc[2048];
+shared vec2 red[32u * 34u];
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;
+    uint ns = gl_NumSubgroups;
+    uint l = gl_SubgroupInvocationID;
+
+    uint slot_val = UintBuf(pc.slot_addr).d[row];
+    uint n = UintBuf(pc.len_addr).d[row];
+
+    uint64_t base = (uint64_t(slot_val) * uint64_t(pc.slot_stride) + uint64_t(head) * uint64_t(pc.cap) * 64ul) * 2ul;
+    uint64_t qo = ((uint64_t(row) * uint64_t(pc.n_heads) + uint64_t(head)) * 64ul + uint64_t(2u * l)) * 4ul;
+    vec2 ql = Vec2Buf(pc.q_addr + qo).d[0] * 0.125;
+
+    uint64_t k_base = pc.k_addr + base + uint64_t(l) * 4ul;
+    uint64_t v_base = pc.v_addr + base + uint64_t(l) * 4ul;
+
+    uint t0 = (n * sg) / ns;
+    uint t1 = (n * (sg + 1u)) / ns;
+    vec2 a = vec2(0.0);
+    float m = NEG;
+    float z = 0.0;
+
+    if (t0 < t1) {
+        for (uint t = t0; t < t1; t++) {
+            vec2 kv = vec2(Half2Buf(k_base + uint64_t(t) * 128ul).d[0]);
+            float s = subgroupAdd(dot(ql, kv));
+            if (l == 0u) sc[t] = s;
+            m = max(m, s);
+        }
+        for (uint t = t0; t < t1; t++) {
+            float st = subgroupBroadcastFirst(l == 0u ? sc[t] : 0.0);
+            float e = exp(st - m);
+            vec2 vv = vec2(Half2Buf(v_base + uint64_t(t) * 128ul).d[0]);
+            a += e * vv;
+            z += e;
+        }
+    }
+
+    red[sg * 34u + l] = a;
+    if (l == 0u) {
+        red[sg * 34u + 32u] = vec2(m, z);
+    }
+    barrier();
+
+    if (sg == 0u) {
+        float M = NEG;
+        for (uint g = 0u; g < ns; g++) {
+            M = max(M, red[g * 34u + 32u].x);
+        }
+        vec2 r = vec2(0.0);
+        float Z = 0.0;
+        for (uint g = 0u; g < ns; g++) {
+            vec2 mz = red[g * 34u + 32u];
+            float e = mz.y > 0.0 ? exp(mz.x - M) : 0.0;
+            r += e * red[g * 34u + l];
+            Z += e * mz.y;
+        }
+        Vec2Out(pc.o_addr + qo).d[0] = r / Z;
+    }
+}

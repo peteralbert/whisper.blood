@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Vec4Out { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t o_addr;
+    uint n_tok;
+    uint n_heads;
+    uint n_win;
+    uint pad;
+} pc;
+
+const float NEG = -1e30;
+const uint KB = 32u;
+
+// 32 keys x 64 dims as 16 vec4s per key = 32 * 16 * 16 bytes = 8192 bytes each (16 KB total).
+shared vec4 ks[KB * 16u];
+shared vec4 vs[KB * 16u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint T = pc.n_tok;
+    uint D = pc.n_heads * 64u;
+    uint64_t base = (uint64_t(gl_WorkGroupID.z) * uint64_t(T) * uint64_t(D) + uint64_t(gl_WorkGroupID.y) * 64ul) * 4ul;
+
+    // 256 threads handle 128 queries (2 threads per query: half_d = 0 -> dims 0..31, half_d = 1 -> dims 32..63).
+    uint q_local = tid >> 1u;
+    uint half_d = tid & 1u;
+    uint qi = gl_WorkGroupID.x * 128u + q_local;
+    bool q_ok = qi < T;
+
+    vec4 qv[8];
+    vec4 ov[8];
+    uint64_t q_row = pc.q_addr + base + uint64_t(q_ok ? qi : 0u) * uint64_t(D) * 4ul + uint64_t(half_d) * 32ul * 4ul;
+    for (uint d = 0u; d < 8u; d++) {
+        qv[d] = q_ok ? (Vec4Buf(q_row).d[d] * 0.125) : vec4(0.0);
+        ov[d] = vec4(0.0);
+    }
+    float M = NEG;
+    float Z = 0.0;
+
+    uint d_off = half_d * 8u;
+    for (uint t = 0u; t < T; t += KB) {
+        // Collaboratively load KB x 64 floats (512 vec4s) of K and V using 256 threads (2 vec4s each).
+        for (uint i = 0u; i < 2u; i++) {
+            uint e = tid + i * 256u;
+            uint r = e >> 4u;
+            uint c4 = e & 15u;
+            bool ok = (t + r) < T;
+            uint tr = ok ? (t + r) : (T - 1u);
+            uint64_t off = base + uint64_t(tr) * uint64_t(D) * 4ul + uint64_t(c4) * 16ul;
+            ks[e] = ok ? Vec4Buf(pc.k_addr + off).d[0] : vec4(0.0);
+            vs[e] = ok ? Vec4Buf(pc.v_addr + off).d[0] : vec4(0.0);
+        }
+        barrier();
+
+        uint kb = min(KB, T - t);
+        // Process keys in sub-blocks of 8 to keep register pressure low.
+        for (uint j0 = 0u; j0 < kb; j0 += 8u) {
+            uint jn = min(8u, kb - j0);
+            float sc[8];
+            float m_blk = NEG;
+            for (uint jj = 0u; jj < jn; jj++) {
+                uint kb_base = (j0 + jj) * 16u + d_off;
+                float s_half = dot(qv[0], ks[kb_base + 0u])
+                             + dot(qv[1], ks[kb_base + 1u])
+                             + dot(qv[2], ks[kb_base + 2u])
+                             + dot(qv[3], ks[kb_base + 3u])
+                             + dot(qv[4], ks[kb_base + 4u])
+                             + dot(qv[5], ks[kb_base + 5u])
+                             + dot(qv[6], ks[kb_base + 6u])
+                             + dot(qv[7], ks[kb_base + 7u]);
+                float s = s_half + subgroupShuffleXor(s_half, 1u);
+                sc[jj] = s;
+                m_blk = max(m_blk, s);
+            }
+            float nm = max(M, m_blk);
+            float alpha = exp(M - nm);
+            Z *= alpha;
+            for (uint d = 0u; d < 8u; d++) ov[d] *= alpha;
+            for (uint jj = 0u; jj < jn; jj++) {
+                float p = exp(sc[jj] - nm);
+                Z += p;
+                uint vb_base = (j0 + jj) * 16u + d_off;
+                for (uint d = 0u; d < 8u; d++) {
+                    ov[d] = fma(vec4(p), vs[vb_base + d], ov[d]);
+                }
+            }
+            M = nm;
+        }
+        barrier();
+    }
+
+    if (q_ok) {
+        float iz = 1.0 / Z;
+        uint64_t o_row = pc.o_addr + base + uint64_t(qi) * uint64_t(D) * 4ul + uint64_t(half_d) * 32ul * 4ul;
+        Vec4Out out_v = Vec4Out(o_row);
+        for (uint d = 0u; d < 8u; d++) {
+            out_v.d[d] = ov[d] * iz;
+        }
+    }
+}

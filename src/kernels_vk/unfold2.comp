@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t h_addr;
+    uint64_t x2_addr;
+    uint n_rows_in;
+    uint n_rows_out;
+    uint n_ch;
+    uint step;
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    uint w = 3u * pc.n_ch;
+    if (col >= w || t >= pc.n_rows_out) return;
+    int s = int(pc.step * t + col % 3u) - 1;
+    float v = 0.0;
+    if (s >= 0 && s < int(pc.n_rows_in)) {
+        v = FloatBuf(pc.h_addr + (uint64_t(s) * uint64_t(pc.n_ch) + uint64_t(col / 3u)) * 4ul).d[0];
+    }
+    FloatOut(pc.x2_addr + (uint64_t(t) * uint64_t(w) + uint64_t(col)) * 4ul).d[0] = v;
+}

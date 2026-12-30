@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint FC_BIAS = 0u;
+layout(constant_id = 1) const uint FC_GELU = 0u;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Half4Buf { f16vec4 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint64_t bias_addr;
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+float gelu(float x) {
+    float z = abs(x) * 0.70710678;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float q = 0.5 * p * exp(-z * z);
+    return x > 0.0 ? (x - x * q) : (x * q);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint l = gl_SubgroupInvocationID;
+    uint o0 = (gl_WorkGroupID.x * 4u + sg) * 4u;
+
+    float s[4][8];
+    for (uint i = 0u; i < 4u; i++) {
+        for (uint r = 0u; r < 8u; r++) {
+            s[i][r] = 0.0;
+        }
+    }
+
+    uint64_t rb = uint64_t(pc.row_bytes);
+    uint64_t w0 = pc.w_addr + uint64_t(o0 + 0u) * rb;
+    uint64_t w1 = pc.w_addr + uint64_t(o0 + 1u) * rb;
+    uint64_t w2 = pc.w_addr + uint64_t(o0 + 2u) * rb;
+    uint64_t w3 = pc.w_addr + uint64_t(o0 + 3u) * rb;
+    bool ok0 = (o0 + 0u) < pc.n_out;
+    bool ok1 = (o0 + 1u) < pc.n_out;
+    bool ok2 = (o0 + 2u) < pc.n_out;
+    bool ok3 = (o0 + 3u) < pc.n_out;
+
+    uint k_end = pc.n_in >> 2u;
+    uint64_t x_stride = uint64_t(pc.n_in) * 4ul;
+    for (uint k = l; k < k_end; k += 32u) {
+        vec4 wv0 = ok0 ? vec4(Half4Buf(w0).d[k]) : vec4(0.0);
+        vec4 wv1 = ok1 ? vec4(Half4Buf(w1).d[k]) : vec4(0.0);
+        vec4 wv2 = ok2 ? vec4(Half4Buf(w2).d[k]) : vec4(0.0);
+        vec4 wv3 = ok3 ? vec4(Half4Buf(w3).d[k]) : vec4(0.0);
+        for (uint r = 0u; r < pc.n_rows; r++) {
+            vec4 xv = Vec4Buf(pc.x_addr + uint64_t(r) * x_stride).d[k];
+            s[0][r] += dot(wv0, xv);
+            s[1][r] += dot(wv1, xv);
+            s[2][r] += dot(wv2, xv);
+            s[3][r] += dot(wv3, xv);
+        }
+    }
+
+    FloatBuf bias = FloatBuf(pc.bias_addr);
+    for (uint i = 0u; i < 4u; i++) {
+        uint o = o0 + i;
+        if (o >= pc.n_out) continue;
+        float bval = (FC_BIAS != 0u) ? bias.d[o] : 0.0;
+        for (uint r = 0u; r < pc.n_rows; r++) {
+            float v = subgroupAdd(s[i][r]);
+            if (l == 0u) {
+                if (FC_BIAS != 0u) v += bval;
+                if (FC_GELU != 0u) v = gelu(v);
+                FloatOut(pc.y_addr + (uint64_t(r) * uint64_t(pc.n_out) + uint64_t(o)) * 4ul).d[0] = v;
+            }
+        }
+    }
+}

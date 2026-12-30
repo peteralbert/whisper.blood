@@ -42,7 +42,9 @@ Unmodified `whisper.cpp` weights · **403 KB** binary · **8-lane** batched deco
 
 ## Quick start
 
-Requires an Apple Silicon Mac (tested on M4) on macOS 15+, Xcode Command Line Tools, and [Blood `0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22).
+Requires either:
+- **macOS:** Apple Silicon Mac (tested on M4) on macOS 15+, Xcode Command Line Tools, and [Blood `0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22).
+- **Linux (including Omarchy / Arch):** A Vulkan 1.3 compute GPU with FP16, `bufferDeviceAddress`, and wave32 subgroup support (tested on AMD Radeon 890M / RADV on Omarchy Linux), `libvulkan.so` (`vulkan-icd-loader` + GPU driver such as `vulkan-radeon`), `clang`, and [Blood `0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22). To recompile GLSL shaders in `src/kernels_vk/` after editing, run `bash scripts/compile_vk_shaders.sh` (requires `glslc` from `shaderc`).
 
 ```sh
 # 1. Install Blood 0.0.22

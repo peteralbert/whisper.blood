@@ -1,0 +1,125 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+struct PickOut {
+    uint token;
+    float logprob;
+    float no_speech;
+    float pad;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UintBuf { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer PickOutBuf { PickOut d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;
+    uint64_t ranges_addr;
+    uint64_t mask_addr;
+    uint64_t out_addr;
+    uint n_vocab;
+    uint n_rows;
+    uint want_no_speech;
+    uint no_speech_id;
+} pc;
+
+const float NEG = -1e30;
+
+shared float tv[32];
+shared uint ti[32];
+
+bool better(float v, uint i, float bv, uint bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+void best_of(inout float v, inout uint i, uint sg, uint ns, uint l) {
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = subgroupShuffleDown(v, off);
+        uint oi = subgroupShuffleDown(i, off);
+        if (better(ov, oi, v, i)) { v = ov; i = oi; }
+    }
+    if (l == 0u) { tv[sg] = v; ti[sg] = i; }
+    barrier();
+    v = tv[0];
+    i = ti[0];
+    for (uint g = 1u; g < ns; g++) {
+        if (better(tv[g], ti[g], v, i)) { v = tv[g]; i = ti[g]; }
+    }
+    barrier();
+}
+
+float sum_of(float s, uint sg, uint ns, uint l) {
+    s = subgroupAdd(s);
+    if (l == 0u) tv[sg] = s;
+    barrier();
+    float t = 0.0;
+    for (uint g = 0u; g < ns; g++) t += tv[g];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint nt = 1024u;
+    uint sg = gl_SubgroupID;
+    uint ns = gl_NumSubgroups;
+    uint l = gl_SubgroupInvocationID;
+    if (row >= pc.n_rows) return;
+
+    FloatBuf x = FloatBuf(pc.logits_addr + uint64_t(row) * uint64_t(pc.n_vocab) * 4ul);
+    uvec4 r = Uvec4Buf(pc.ranges_addr).d[row];
+    UintBuf mask = UintBuf(pc.mask_addr);
+
+    float mt = NEG, ms = NEG, ma = NEG;
+    uint it = 0xffffffffu, is_tok = 0xffffffffu, ia = 0u;
+    for (uint v = tid; v < pc.n_vocab; v += nt) {
+        float z = x.d[v];
+        if (z > ma) ma = z;
+        if (((mask.d[v >> 5u] >> (v & 31u)) & 1u) != 0u) continue;
+        if (v >= r.x && v < r.y && z > mt) { mt = z; it = v; }
+        if (v >= r.z && v < r.w && z > ms) { ms = z; is_tok = v; }
+    }
+    best_of(mt, it, sg, ns, l);
+    best_of(ms, is_tok, sg, ns, l);
+    best_of(ma, ia, sg, ns, l);
+
+    float mm = max(mt, ms);
+    float s_ts = 0.0, s_tt = 0.0, s_all = 0.0;
+    for (uint v = tid; v < pc.n_vocab; v += nt) {
+        float z = x.d[v];
+        if (pc.want_no_speech != 0u) s_all += exp(z - ma);
+        if (((mask.d[v >> 5u] >> (v & 31u)) & 1u) != 0u) continue;
+        bool in_ts = (v >= r.z && v < r.w);
+        if (in_ts) s_ts += exp(z - ms);
+        if (in_ts || (v >= r.x && v < r.y)) s_tt += exp(z - mm);
+    }
+    s_ts = sum_of(s_ts, sg, ns, l);
+    s_tt = sum_of(s_tt, sg, ns, l);
+    s_all = sum_of(s_all, sg, ns, l);
+
+    if (tid == 0u) {
+        bool have_ts = (is_tok != 0xffffffffu);
+        float ts = have_ts ? (ms + log(s_ts)) : NEG;
+        PickOut o;
+        if (have_ts && ts > mt) {
+            o.token = is_tok;
+            o.logprob = ms - ts;
+        } else {
+            o.token = it;
+            o.logprob = mt - (mm + log(s_tt));
+        }
+        o.no_speech = (pc.want_no_speech != 0u) ? (exp(x.d[pc.no_speech_id] - ma) / s_all) : 0.0;
+        o.pad = 0.0;
+        PickOutBuf(pc.out_addr).d[row] = o;
+    }
+}

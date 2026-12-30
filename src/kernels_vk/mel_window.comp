@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t logmel_addr;
+    uint64_t x1_addr;
+    uint first_frame;
+    uint n_frames;
+    uint n_mels;
+    uint stride;
+    float floor_log;
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (col >= pc.stride || t >= 3000u) return;
+    float v = 0.0;
+    if (col < 3u * pc.n_mels) {
+        uint c = col / 3u;
+        uint j = col % 3u;
+        int s = int(t) + int(j) - 1;
+        if (s >= 0 && s < int(pc.n_frames)) {
+            uint64_t idx = (uint64_t(pc.first_frame) + uint64_t(s)) * uint64_t(pc.n_mels) + uint64_t(c);
+            float m = FloatBuf(pc.logmel_addr + idx * 4ul).d[0];
+            v = (max(m, pc.floor_log) + 4.0) / 4.0;
+        }
+    }
+    FloatOut(pc.x1_addr + (uint64_t(t) * uint64_t(pc.stride) + uint64_t(col)) * 4ul).d[0] = v;
+}

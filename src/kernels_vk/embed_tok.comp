@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UintBuf { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer HalfBuf { float16_t d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t token_addr;
+    uint64_t pos_addr;
+    uint64_t embedding_addr;
+    uint64_t positions_addr;
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint n_embd;
+    uint n_rows;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint r = gl_GlobalInvocationID.y;
+    if (c >= pc.n_embd || r >= pc.n_rows) return;
+    uint tok = UintBuf(pc.token_addr).d[r];
+    uint p = UintBuf(pc.pos_addr).d[r];
+    uint64_t out_off = (uint64_t(r) * uint64_t(pc.n_embd) + uint64_t(c)) * 4ul;
+    uint64_t emb_off = (uint64_t(tok) * uint64_t(pc.n_embd) + uint64_t(c)) * 2ul;
+    uint64_t pos_off = (uint64_t(p) * uint64_t(pc.n_embd) + uint64_t(c)) * 4ul;
+    FloatOut(pc.a_addr + out_off).d[0] = float(HalfBuf(pc.embedding_addr + emb_off).d[0]);
+    FloatOut(pc.b_addr + out_off).d[0] = FloatBuf(pc.positions_addr + pos_off).d[0];
+}

@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer FloatBuf { float d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatOut { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t spec_addr;
+    uint64_t filters_addr;
+    uint64_t logmel_addr;
+    uint64_t fmax_addr;
+    uint first_frame;
+    uint n_frames;
+    uint _p2;
+    uint _p3;
+} pc;
+
+shared float power[201];
+shared float logs[80];
+
+void main() {
+    uint f = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (f >= pc.n_frames) return;
+    FloatBuf row = FloatBuf(pc.spec_addr + uint64_t(f) * 402ul * 4ul);
+    for (uint k = tid; k < 201u; k += 128u) {
+        float re = row.d[k];
+        float im = row.d[201u + k];
+        power[k] = re * re + im * im;
+    }
+    barrier();
+    uint64_t t = uint64_t(pc.first_frame) + uint64_t(f);
+    if (tid < 80u) {
+        FloatBuf filt = FloatBuf(pc.filters_addr + uint64_t(tid) * 201ul * 4ul);
+        float s = 0.0;
+        for (uint k = 0u; k < 201u; k++) {
+            s += filt.d[k] * power[k];
+        }
+        float l = log2(max(s, 1e-10)) * 0.30102999566398119521;
+        FloatOut(pc.logmel_addr + (t * 80ul + uint64_t(tid)) * 4ul).d[0] = l;
+        logs[tid] = l;
+    }
+    barrier();
+    if (tid == 0u) {
+        float m = logs[0];
+        for (uint i = 1u; i < 80u; i++) {
+            m = max(m, logs[i]);
+        }
+        FloatOut(pc.fmax_addr + t * 4ul).d[0] = m;
+    }
+}
